@@ -33,10 +33,15 @@ async function requireStaff(){if(!session){loginDialog();return false}if(!isStaf
 async function fetchExpenses(){const {data,error}=await supabaseClient.from("expenses").select("*, documents(id,title,file_name,file_url,mime_type)").order("expense_date",{ascending:false});if(error)throw error;return data||[]}
 async function fetchRepairs(){const {data,error}=await supabaseClient.from("maintenance").select("*, documents(id,title,file_name,file_url,mime_type)").order("start_date",{ascending:false});if(error)throw error;return data||[]}
 async function fetchDocuments(){const {data,error}=await supabaseClient.from("documents").select("*").order("created_at",{ascending:false});if(error)throw error;return data||[]}
+async function fetchDues(){const {data,error}=await supabaseClient.from("monthly_dues").select("*, documents(id,title,file_name,file_url,mime_type)").order("billing_month",{ascending:false});if(error)throw error;return data||[]}
+const DUE_LABELS={paid:"مدفوع",partial:"جزئي",unpaid:"غير مدفوع",overdue:"متأخر"};
+const monthText=ym=>{if(!ym)return"";const [y,m]=String(ym).split("-");if(!y||!m)return ym;try{return new Intl.DateTimeFormat("ar-MA",{month:"long",year:"numeric"}).format(new Date(Number(y),Number(m)-1,1))}catch{return ym}};
+const calcDueStatus=x=>{const due=Number(x.amount_due||0),paid=Number(x.amount_paid||0);if(due>0&&paid>=due)return"paid";if(paid>0&&paid<due)return"partial";return x.status||"unpaid"};
 async function updateStats(){
-  if(!session){$("#totalExpenses").textContent="—";$("#repairCount").textContent="—";$("#documentCount").textContent="—";return}
-  const [e,r,d]=await Promise.all([supabaseClient.from("expenses").select("amount"),supabaseClient.from("maintenance").select("id"),supabaseClient.from("documents").select("id")]);
+  if(!session){$("#pendingDues").textContent="—";$("#totalExpenses").textContent="—";$("#repairCount").textContent="—";$("#documentCount").textContent="—";return}
+  const [e,r,d,du]=await Promise.all([supabaseClient.from("expenses").select("amount"),supabaseClient.from("maintenance").select("id"),supabaseClient.from("documents").select("id"),supabaseClient.from("monthly_dues").select("amount_due,amount_paid")]);
   $("#totalExpenses").textContent=money((e.data||[]).reduce((s,x)=>s+Number(x.amount||0),0));$("#repairCount").textContent=(r.data||[]).length;$("#documentCount").textContent=(d.data||[]).length;
+  if(du.error){$("#pendingDues").textContent="—"}else{const rem=(du.data||[]).reduce((s,x)=>s+Math.max(0,Number(x.amount_due||0)-Number(x.amount_paid||0)),0);$("#pendingDues").textContent=money(rem)}
 }
 function expenseForm(){open("إضافة مصروف",`<form class="form" id="expenseForm"><label>وصف المصروف<input name="title" required placeholder="مثلاً: إصلاح الإنارة"></label><label>التاريخ<input name="date" type="date" required value="${new Date().toISOString().slice(0,10)}"></label><label>المبلغ (درهم)<input name="amount" type="number" min="0" step="0.01" required></label><label>الفئة<select name="category"><option value="general">عام</option><option value="maintenance">صيانة</option><option value="utilities">ماء/كهرباء</option><option value="cleaning">نظافة</option><option value="security">حراسة</option><option value="supplies">مستلزمات</option><option value="other">أخرى</option></select></label><label>المستفيد / الشركة<input name="beneficiary"></label><label>ملاحظات<textarea name="description"></textarea></label><label>البون أو الفاتورة<input name="file" type="file" accept="image/*,.pdf"></label><div class="actions"><button class="btn">حفظ المصروف</button><button class="btn secondary" type="button" id="cancel">إلغاء</button></div></form>`);$("#cancel").onclick=close;$("#expenseForm").onsubmit=saveExpense}
 async function saveExpense(e){e.preventDefault();if(!await requireStaff())return;const f=new FormData(e.target);try{const {data,error}=await supabaseClient.from("expenses").insert({title:f.get("title"),expense_date:f.get("date"),amount:Number(f.get("amount")),category:f.get("category"),beneficiary:f.get("beneficiary"),description:f.get("description"),created_by:session.user.id}).select().single();if(error)throw error;const file=e.target.file.files[0];if(file){const doc=await uploadDocument(file,{title:f.get("title"),category:"finance",expense_id:data.id});await supabaseClient.from("expenses").update({document_id:doc.id}).eq("id",data.id)}close();await updateStats();showExpenses()}catch(err){open("خطأ",`<div class="empty">تعذر حفظ المصروف: ${esc(err.message)}</div>`)}}
@@ -90,8 +95,126 @@ async function showNotifications(){
   }catch(e){open("الإشعارات",`<div class="empty">تعذر تحميل الإشعارات: ${esc(e.message)}</div>`)}
 }
 
-function info(){open("دفتر ديار الرحمة",`<div class="record"><b>الهدف</b><p class="mini">التطبيق يجمع المصاريف والإصلاحات والوثائق في دفتر إلكتروني مشترك يستفيد منه السكان.</p></div><div class="record"><b>الصلاحيات</b><p class="mini">السكان يشاهدون المعلومات المنشورة، بينما الإدارة والمكلفون يمكنهم تسجيل المصاريف والإصلاحات ورفع الوثائق.</p></div>`)}
-function nav(n){if(n==="home"){scrollTo({top:0,behavior:"smooth"});return}if(n==="expenses")showExpenses();if(n==="repairs")showRepairs();if(n==="documents")showDocuments();if(n==="notify")showNotifications();if(n==="info")info();if(n==="more")open("المزيد",`<p><a href="${CONFIG.blogUrl}" target="_blank" rel="noopener">🌐 موقع ديار الرحمة</a></p><p>الكراء والشراء مؤجلان للمرحلة الثانية. مركز الإشعارات موجود الآن، وإشعارات الهاتف الفورية سنفعّلها بعد إعداد Push الآمن.</p>`)}
+function dueForm(){
+  const now=new Date(),ym=now.toISOString().slice(0,7),today=now.toISOString().slice(0,10);
+  open("تسجيل واجب شهري",`<form class="form" id="dueForm"><label>اسم الساكن<input name="resident_name" required placeholder="مثلاً: محمد العلمي"></label><label>العمارة<input name="building" placeholder="مثلاً: عمارة A"></label><label>الشقة<input name="apartment" required placeholder="مثلاً: 12"></label><label>الشهر<input name="billing_month" type="month" required value="${ym}"></label><label>الواجب الشهري (درهم)<input name="amount_due" type="number" min="0" step="0.01" required value="200"></label><label>المبلغ المؤدى (درهم)<input name="amount_paid" type="number" min="0" step="0.01" value="0"></label><label>الحالة<select name="status"><option value="unpaid">غير مدفوع</option><option value="paid">مدفوع</option><option value="partial">جزئي</option><option value="overdue">متأخر</option></select></label><label>آخر أجل للأداء<input name="due_date" type="date" value="${today}"></label><label>ملاحظات<textarea name="notes" placeholder="طريقة الأداء أو ملاحظة اختيارية"></textarea></label><label>وصل الأداء (اختياري)<input name="file" type="file" accept="image/*,.pdf"></label><div class="actions"><button class="btn">حفظ الواجب</button><button class="btn secondary" type="button" id="cancelDue">إلغاء</button></div></form>`);
+  $("#cancelDue").onclick=()=>showDues();
+  $("#dueForm").onsubmit=saveDue;
+}
+async function saveDue(e){
+  e.preventDefault();if(!await requireStaff())return;
+  const f=new FormData(e.target);
+  const amountDue=Number(f.get("amount_due")||0),amountPaid=Number(f.get("amount_paid")||0);
+  let status=f.get("status");
+  if(amountDue>0&&amountPaid>=amountDue)status="paid";
+  else if(amountPaid>0&&amountPaid<amountDue)status="partial";
+  try{
+    const {data,error}=await supabaseClient.from("monthly_dues").insert({
+      resident_name:f.get("resident_name"),
+      building:f.get("building")||null,
+      apartment:f.get("apartment"),
+      billing_month:f.get("billing_month"),
+      amount_due:amountDue,
+      amount_paid:amountPaid,
+      status,
+      due_date:f.get("due_date")||null,
+      paid_date:status==="paid"?new Date().toISOString().slice(0,10):null,
+      notes:f.get("notes")||null,
+      created_by:session.user.id
+    }).select().single();
+    if(error)throw error;
+    const file=e.target.file.files[0];
+    if(file){
+      const doc=await uploadDocument(file,{title:`وصل واجب ${f.get("billing_month")} - شقة ${f.get("apartment")}`,category:"finance"});
+      await supabaseClient.from("monthly_dues").update({document_id:doc.id}).eq("id",data.id);
+    }
+    close();await updateStats();showDues(f.get("billing_month"),"all");
+  }catch(err){open("خطأ",`<div class="empty">تعذر حفظ الواجب الشهري: ${esc(err.message)}</div>`)}
+}
+async function markDuePaid(id,amountDue){
+  if(!await requireStaff())return;
+  try{
+    const {error}=await supabaseClient.from("monthly_dues").update({amount_paid:Number(amountDue||0),status:"paid",paid_date:new Date().toISOString().slice(0,10)}).eq("id",id);
+    if(error)throw error;
+    await updateStats();showDues(duesState.month,duesState.status);
+  }catch(err){open("خطأ",`<div class="empty">تعذر تحديث حالة الأداء: ${esc(err.message)}</div>`)}
+}
+const duesState={month:"",status:"all"};
+async function showDues(month=duesState.month,status=duesState.status){
+  duesState.month=month;duesState.status=status;
+  if(!session){open("الواجبات الشهرية",authMessage());$("#loginNow").onclick=loginDialog;return}
+  try{
+    const all=await fetchDues();
+    const list=all.filter(x=>{
+      const mOk=!duesState.month||x.billing_month===duesState.month;
+      const s=calcDueStatus(x);
+      const sOk=duesState.status==="all"||s===duesState.status;
+      return mOk&&sOk;
+    });
+    const scoped=all.filter(x=>!duesState.month||x.billing_month===duesState.month);
+    const totalDue=scoped.reduce((s,x)=>s+Number(x.amount_due||0),0);
+    const totalPaid=scoped.reduce((s,x)=>s+Number(x.amount_paid||0),0);
+    const totalRem=Math.max(0,totalDue-totalPaid);
+    const pct=totalDue>0?Math.min(100,Math.round((totalPaid/totalDue)*100)):0;
+    const chips=[["all","الكل"],["paid","مدفوع"],["partial","جزئي"],["unpaid","غير مدفوع"],["overdue","متأخر"]];
+    open("الواجبات الشهرية",`
+      ${isStaff()?'<div class="actions" style="margin-top:0;margin-bottom:8px"><button class="btn" id="addDue">＋ تسجيل واجب شهري</button></div>':''}
+      <div class="dues-kpis">
+        <div class="dues-kpi"><small>إجمالي الواجبات</small><b>${money(totalDue)}</b></div>
+        <div class="dues-kpi paid"><small>المحصّل</small><b>${money(totalPaid)}</b></div>
+        <div class="dues-kpi pending"><small>الباقي / الديون</small><b>${money(totalRem)}</b></div>
+      </div>
+      <div class="dues-progress">
+        <div class="dues-progress-head"><span>نسبة التحصيل ${duesState.month?`(${esc(monthText(duesState.month))})`:"(كل الأشهر)"}</span><span>${pct}%</span></div>
+        <div class="dues-progress-track"><div class="dues-progress-fill" style="width:${pct}%"></div></div>
+      </div>
+      <div class="dues-filters">
+        <div class="dues-month-row">
+          <input type="month" id="dueMonthFilter" value="${esc(duesState.month)}">
+          <button class="btn secondary" type="button" id="clearDueMonth">كل الأشهر</button>
+        </div>
+        <div class="chip-row">${chips.map(([k,l])=>`<button type="button" class="chip ${duesState.status===k?"active":""}" data-due-status="${k}">${l}</button>`).join("")}</div>
+      </div>
+      <div>${list.length?list.map(x=>{
+        const st=calcDueStatus(x),rem=Math.max(0,Number(x.amount_due||0)-Number(x.amount_paid||0));
+        return `<div class="record">
+          <div class="record-head">
+            <div>
+              <div class="record-title">${esc(x.resident_name||"ساكن")}${x.apartment?` · شقة ${esc(x.apartment)}`:""}</div>
+              <div class="meta">${x.building?esc(x.building)+" · ":""}${esc(monthText(x.billing_month))}${x.due_date?" · الأجل: "+dateText(x.due_date):""}</div>
+            </div>
+            <span class="badge ${st}">${DUE_LABELS[st]||esc(st)}</span>
+          </div>
+          <div class="due-breakdown">
+            <span>الواجب: <b>${money(x.amount_due)}</b></span>
+            <span class="paid-txt">المؤدى: ${money(x.amount_paid)}</span>
+            ${rem>0?`<span class="rem-txt">المتبقي: ${money(rem)}</span>`:""}
+          </div>
+          ${x.notes?`<div class="meta">${esc(x.notes)}</div>`:""}
+          <div class="actions">
+            ${isStaff()&&st!=="paid"?`<button class="btn paid-btn" data-mark-paid="${esc(x.id)}" data-due-amount="${Number(x.amount_due||0)}">✓ تسجيل الدفع</button>`:""}
+            ${x.documents?.file_url?`<button class="btn secondary" data-doc="${esc(x.documents.id)}">📎 الوصل</button>`:""}
+          </div>
+        </div>`;
+      }).join(""):'<div class="empty">لا توجد واجبات شهرية مطابقة للفلتر الحالي.</div>'}</div>
+    `);
+    if($("#addDue"))$("#addDue").onclick=dueForm;
+    $("#dueMonthFilter").onchange=e=>showDues(e.target.value,duesState.status);
+    $("#clearDueMonth").onclick=()=>showDues("",duesState.status);
+    $$('[data-due-status]').forEach(b=>b.onclick=()=>showDues(duesState.month,b.dataset.dueStatus));
+    $$('[data-mark-paid]').forEach(b=>b.onclick=()=>markDuePaid(b.dataset.markPaid,b.dataset.dueAmount));
+    $$('[data-doc]').forEach(b=>b.onclick=()=>downloadDocument(b.dataset.doc));
+  }catch(e){
+    const msg=String(e?.message||"");
+    const setupHint=msg.includes("monthly_dues")||e?.code==="42P01"
+      ?"لم يتم إنشاء جدول <code>monthly_dues</code> في Supabase بعد. شغّل ملف <code>supabase_monthly_dues.sql</code> داخل SQL Editor لتفعيل هذا القسم."
+      :esc(msg);
+    open("الواجبات الشهرية",`<div class="empty">${setupHint}</div>`);
+  }
+}
+
+function info(){open("دفتر ديار الرحمة",`<div class="record"><b>الهدف</b><p class="mini">التطبيق يجمع الواجبات الشهرية والمصاريف والإصلاحات والوثائق في دفتر إلكتروني مشترك يستفيد منه السكان.</p></div><div class="record"><b>الصلاحيات</b><p class="mini">السكان يشاهدون المعلومات المنشورة، بينما الإدارة والمكلفون يمكنهم تسجيل الواجبات والمصاريف والإصلاحات ورفع الوثائق.</p></div>`)}
+function nav(n){if(n==="home"){scrollTo({top:0,behavior:"smooth"});return}if(n==="dues")showDues();if(n==="expenses")showExpenses();if(n==="repairs")showRepairs();if(n==="documents")showDocuments();if(n==="notify")showNotifications();if(n==="info")info();if(n==="more")open("المزيد",`<p><a href="${CONFIG.blogUrl}" target="_blank" rel="noopener">🌐 موقع ديار الرحمة</a></p><p>الكراء والشراء مؤجلان للمرحلة الثانية. مركز الإشعارات موجود الآن، وإشعارات الهاتف الفورية سنفعّلها بعد إعداد Push الآمن.</p>`)}
 async function loadBlogger(){const key=CONFIG.bloggerApiKey;if(!key||key.includes("PUT_YOUR")){return $("#posts").innerHTML='<div class="empty">الإعلانات من الموقع ستظهر هنا بعد وضع Blogger API Key. الدفتر الإلكتروني المشترك يعمل بشكل مستقل.</div>'}try{const b=await (await fetch(`https://www.googleapis.com/blogger/v3/blogs/byurl?url=${encodeURIComponent(CONFIG.blogUrl)}&key=${encodeURIComponent(key)}`)).json();blog=b;const d=await (await fetch(`https://www.googleapis.com/blogger/v3/blogs/${b.id}/posts?key=${encodeURIComponent(key)}&maxResults=6&fetchBodies=true&orderBy=published`)).json();$("#posts").innerHTML=(d.items||[]).map(p=>`<article class="post"><h3>${esc(p.title)}</h3><div class="date">${dateText(p.published)}</div><div class="excerpt">${esc((p.content||"").replace(/<[^>]*>/g," ").slice(0,160))}</div></article>`).join("")||'<div class="empty">لا توجد منشورات.</div>'}catch(e){$("#posts").innerHTML='<div class="empty">تعذر تحميل مستجدات الموقع حالياً.</div>'}}
 $$('[data-nav]').forEach(b=>b.onclick=()=>nav(b.dataset.nav));$$('[data-action="announcements"]').forEach(b=>b.onclick=()=>document.querySelector("#posts")?.scrollIntoView({behavior:"smooth"}));$("#closeDialog").onclick=close;$("#notifyBtn").onclick=showNotifications;loadAuth().then(()=>{updateStats();loadBlogger();refreshNotifyBadge()});
 if("serviceWorker"in navigator)addEventListener("load",()=>navigator.serviceWorker.register("./sw.js").catch(()=>{}));
